@@ -12,9 +12,9 @@ Accuracy is always top-1 accuracy on test.txt (never trained on).
 Writes /kaggle/working/model.pt and /kaggle/working/metrics.json (read by the web app).
 """
 import os
-os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")  # never initialise CUDA in the parent before fork
 
-import csv, json, math, random, socket, subprocess, sys, time
+import csv, json, math, random, shutil, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +22,6 @@ from PIL import Image
 import torch
 import torch.nn as nn
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torchvision
 import torchvision.transforms as T
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -48,15 +47,22 @@ RETRAIN_EXTRA = 30000
 RETRAIN_LR = 0.005
 PER_GPU_BATCH = 128
 WEIGHT_DECAY = 5e-5
-TRAIN_SIZE, TEST_RESIZE, TEST_SIZE = 176, 256, 224
+TRAIN_SIZE, TEST_RESIZE, TEST_SIZE = 224, 256, 224
 MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 
 INPUT, OUT, TMP = Path("/kaggle/input"), Path("/kaggle/working"), Path("/tmp/pdc")
-T0 = time.time()
+LOCAL = Path("/tmp/food101")     # local-disk copy of the images we use (Kaggle input is network storage)
+T0 = float(os.environ.get("PDC_T0", time.time()))   # workers inherit the parent's start time
 
 
 def log(*a):
-    print(f"[{(time.time() - T0) / 60:6.1f} min]", *a, flush=True)
+    line = f"[{(time.time() - T0) / 60:6.1f} min] " + " ".join(str(x) for x in a)
+    print(line, flush=True)
+    try:  # forked DDP workers may not reach the notebook log: keep a copy in the kernel output too
+        with open(OUT / "train_log.txt", "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
 
 # ------------------------------------------------------------------ locating the inputs
@@ -105,12 +111,35 @@ def count_gpus():
         return 0
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+def cache_images(food, rels):
+    """Copy the needed JPEGs from /kaggle/input to local disk with 64 threads (hides storage latency)."""
+    t = time.time()
+    for c in {r.split("/")[0] for r in rels}:
+        (LOCAL / "images" / c).mkdir(parents=True, exist_ok=True)
+
+    def cp(rel):
+        d = LOCAL / "images" / f"{rel}.jpg"
+        if not d.exists():
+            shutil.copyfile(food / "images" / f"{rel}.jpg", d)
+        return d.stat().st_size
+
+    with ThreadPoolExecutor(64) as ex:
+        size = sum(ex.map(cp, rels, chunksize=64))
+    log(f"cached {len(rels)} images ({size / 2**30:.2f} GB) to local disk in {time.time() - t:.0f}s")
+    return LOCAL
+
+
+def own_source():
+    """Source of this script (works as a plain .py file and inside Kaggle's notebook kernel)."""
+    try:
+        return Path(__file__).read_text()
+    except (NameError, OSError):
+        pass
+    try:
+        return "\n".join(get_ipython().user_ns["In"][1:])  # noqa: F821
+    except Exception:
+        import inspect
+        return inspect.getsource(sys.modules[__name__])
 
 
 # ------------------------------------------------------------------ data
@@ -158,8 +187,7 @@ def train_worker(rank, world, cfg):
     torch.manual_seed(1234 + rank)
     torch.backends.cudnn.benchmark = True
     if world > 1:
-        os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "127.0.0.1", str(cfg["port"])
-        dist.init_process_group("nccl", rank=rank, world_size=world)
+        dist.init_process_group("nccl", rank=rank, world_size=world)   # MASTER_ADDR/PORT set by torchrun
     torch.cuda.set_device(rank)
     dev = torch.device(f"cuda:{rank}")
 
@@ -198,7 +226,9 @@ def train_worker(rank, world, cfg):
         seen = 0
         torch.cuda.synchronize()
         t = time.time()
-        for x, y in loader:
+        for i, (x, y) in enumerate(loader):
+            if rank == 0 and ep == 0 and i in (0, 20, 100):
+                log(f"[{cfg['tag']}] epoch 1 step {i}/{len(loader)} ({time.time() - t:.1f}s)")
             x, y = gpu_norm(x, dev), y.to(dev, non_blocking=True)
             with torch.autocast("cuda", dtype=torch.float16):
                 out = model(x)
@@ -228,9 +258,18 @@ def train_worker(rank, world, cfg):
 
 
 def run_training(world, cfg):
-    cfg = dict(cfg, port=free_port())
-    # fork: children inherit the image lists; the parent has not touched CUDA
-    mp.start_processes(train_worker, args=(world, cfg), nprocs=world, join=True, start_method="fork")
+    """Launch one process per GPU with torchrun (DDP over NCCL) and stream their output."""
+    cfg_path, worker = TMP / "worker_cfg.json", TMP / "ddp_worker.py"
+    json.dump(cfg, open(cfg_path, "w"))
+    worker.write_text(own_source())
+    env = dict(os.environ, PDC_WORKER_CFG=str(cfg_path), PDC_T0=str(T0), OMP_NUM_THREADS="1")
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={world}", str(worker)]
+    log("launch:", " ".join(cmd[2:]))
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in p.stdout:
+        print(line.rstrip(), flush=True)
+    if p.wait() != 0:
+        raise SystemExit(f"torchrun failed with exit code {p.returncode}")
     return json.load(open(cfg["result"]))["epoch_times"]
 
 
@@ -278,6 +317,9 @@ def main():
 
     prev_model = ckpt_dir / "model.pt" if ckpt_dir and (ckpt_dir / "model.pt").is_file() else None
     tmp_model = TMP / "model_state.pt"
+    src_food = food
+    if prev_model is None:
+        food = cache_images(src_food, train + test)
     base = dict(root=str(food), n_classes=len(classes), result=str(TMP / "result.json"))
     extra = {}
 
@@ -287,7 +329,7 @@ def main():
         if n_gpu < 2:
             raise SystemExit(f"First run needs GPU T4 x2, but only {n_gpu} GPU(s) are attached")
         t1 = run_training(1, dict(base, tag="1-GPU timing", items=train_items, epochs=1, init="imagenet",
-                                  lr=FIRST_LR, warmup=200, workers=cpus, save=None))[0]
+                                  lr=FIRST_LR, warmup=200, workers=cpus + 1, save=None))[0]
         log(f"1-GPU epoch time: {t1:.1f}s")
         est = t1 / 1.8
         epochs = int(min(FIRST_EPOCHS[1], max(FIRST_EPOCHS[0], round(FIRST_TARGET_MIN * 60 / est))))
@@ -295,7 +337,7 @@ def main():
         t_start = time.time()
         times = run_training(n_gpu, dict(base, tag=f"{n_gpu}-GPU DDP", items=train_items, epochs=epochs,
                                          init="imagenet", lr=FIRST_LR, warmup=500,
-                                         workers=max(2, cpus // n_gpu), save=str(tmp_model)))
+                                         workers=max(3, cpus // n_gpu + 1), save=str(tmp_model)))
         trained_on_batch, gpus = "none", n_gpu
         extra = dict(run_type="first", epochs=epochs, train_images=len(train_items),
                      epoch_time_1gpu_s=round(t1, 1), epoch_time_2gpu_s=round(times[0], 1),
@@ -314,17 +356,19 @@ def main():
         with open(batch_dir / "batch.csv", newline="") as f:
             for row in csv.DictReader(f):
                 rel, lab = row["image_id"].strip(), row["label"].strip()
-                if lab in cidx and (food / "images" / f"{rel}.jpg").is_file():
+                if lab in cidx and (src_food / "images" / f"{rel}.jpg").is_file():
                     batch_items.append((rel, cidx[lab]))      # class always taken from `label`
                 else:
                     skipped += 1
         log(f"batch {batch_name}: {len(batch_items)} rows used, {skipped} skipped")
         rehearsal = random.Random(f"{SPLIT_SEED}-{MODEL_VERSION}").sample(train_items, RETRAIN_EXTRA)
         items = batch_items + rehearsal
+        food = cache_images(src_food, [r for r, _ in items] + test)
+        base["root"] = str(food)
         t_start = time.time()
         times = run_training(n_gpu, dict(base, tag=f"retrain {n_gpu}-GPU DDP", items=items, epochs=RETRAIN_EPOCHS,
                                          init=str(prev_model), lr=RETRAIN_LR, warmup=100,
-                                         workers=max(2, cpus // n_gpu), save=str(tmp_model)))
+                                         workers=max(3, cpus // n_gpu + 1), save=str(tmp_model)))
         trained_on_batch = batch_name
         gpus = prev["gpus"]                      # describe the FIRST full training run -> keep unchanged
         extra = dict(run_type="retrain", epochs=RETRAIN_EPOCHS, train_images=len(items),
@@ -359,5 +403,14 @@ def main():
     log("done")
 
 
+def worker_main():
+    cfg = json.load(open(os.environ["PDC_WORKER_CFG"]))
+    cfg["items"] = [tuple(x) for x in cfg["items"]]
+    train_worker(int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1)), cfg)
+
+
 if __name__ == "__main__":
-    main()
+    if os.environ.get("PDC_WORKER_CFG"):
+        worker_main()
+    else:
+        main()

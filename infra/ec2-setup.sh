@@ -14,7 +14,7 @@ apt-get install -y openjdk-21-jre-headless fontconfig docker.io git curl jq pyth
 systemctl enable --now docker
 
 python3 -m venv /opt/kaggle
-/opt/kaggle/bin/pip install -q --upgrade pip kaggle
+/opt/kaggle/bin/pip install -q --upgrade pip kaggle six
 ln -sf /opt/kaggle/bin/kaggle /usr/local/bin/kaggle
 
 id jenkins || useradd -r -m -d /var/lib/jenkins -s /bin/bash jenkins
@@ -28,7 +28,7 @@ java -jar /opt/jenkins/plugin-manager.jar --war /opt/jenkins/jenkins.war -d /var
      --plugins git github credentials-binding configuration-as-code timestamper
 
 # admin password (read it with: sudo cat /var/lib/jenkins/admin-password)
-[ -f /var/lib/jenkins/admin-password ] || head -c 24 /dev/urandom | base64 | tr -d '/+=' > /var/lib/jenkins/admin-password
+[ -f /var/lib/jenkins/admin-password ] || head -c 24 /dev/urandom | base64 | tr -d '/+=\n' > /var/lib/jenkins/admin-password
 chmod 600 /var/lib/jenkins/admin-password
 
 cat > /var/lib/jenkins/casc.yaml <<'CASC'

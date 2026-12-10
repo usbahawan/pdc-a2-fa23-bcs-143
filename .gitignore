@@ -1,0 +1,7 @@
+model/
+kaggle_out/
+__pycache__/
+*.pyc
+.venv/
+*.pem
+food-101-meta/
